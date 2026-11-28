@@ -13,13 +13,13 @@
 #include "radio.h"
 
 #include <ctype.h>
-#include <stdarg.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/i2c-dev.h>
 #include <linux/spi/spidev.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,12 +29,18 @@
 #include <time.h>
 #include <unistd.h>
 
-radio_shared R = {.lock = PTHREAD_MUTEX_INITIALIZER};
+radio_shared R = {.lock = PTHREAD_MUTEX_INITIALIZER, .band = 0};
 
+int radio_sim;
 static pthread_t thr;
 static volatile int thr_stop;
 static int thr_running;
-static volatile int band_req = -1; // band change requested by the UI
+
+// Requests from the UI, guarded by R.lock.
+static int req_band = -1;
+static int req_span;
+static double req_f0, req_f1;
+static int want_band = 0; // band to start with after detection
 
 static const radio_band sx_bands[] = {
     {"868 SRD", 863.0, 870.0},
@@ -47,16 +53,25 @@ static const radio_band cc_bands[] = {
     {"868 SRD", 863.0, 870.0},
     {"433 WIDE", 415.0, 455.0},
     {"868 WIDE", 840.0, 900.0},
+    {"915 US", 902.0, 928.0},
     {"315 BAND", 300.0, 348.0},
-    {"779-928", 779.0, 928.0},
 };
 
 const radio_band *radio_bands(int kind, int *n)
 {
     if (kind == RK_SX1262) { *n = (int)(sizeof sx_bands / sizeof sx_bands[0]); return sx_bands; }
-    if (kind == RK_CC1101) { *n = (int)(sizeof cc_bands / sizeof cc_bands[0]); return cc_bands; }
+    if (kind == RK_CC1101 || kind == RK_SIM) { *n = (int)(sizeof cc_bands / sizeof cc_bands[0]); return cc_bands; }
     *n = 0;
     return NULL;
+}
+
+void radio_limits(int kind, double c, double *lo, double *hi)
+{
+    if (kind == RK_SX1262) { *lo = 850; *hi = 930; return; }
+    // CC1101 and the simulator share the three CC1101 sub-bands.
+    if (c < 368) { *lo = 300; *hi = 348; }
+    else if (c < 620) { *lo = 387; *hi = 464; }
+    else { *lo = 779; *hi = 928; }
 }
 
 __attribute__((format(printf, 2, 3)))
@@ -96,8 +111,9 @@ static int gpio_open(void)
     int fd = open("/dev/gpiomem", O_RDWR | O_SYNC | O_CLOEXEC);
     if (fd < 0) return -1;
     void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    int e = errno;
     close(fd);
-    if (p == MAP_FAILED) return -1;
+    if (p == MAP_FAILED) { errno = e; return -1; }
     gpio = p;
     return 0;
 }
@@ -113,6 +129,7 @@ static int gpio_read(int pin) { return (int)((gpio[13] >> pin) & 1); }
 // ------------------------------------------------------------------- SPI
 static int spi_fd = -1;
 static uint32_t spi_hz = 500000;
+static int spi_errors;
 
 static int spi_open(uint32_t hz)
 {
@@ -134,7 +151,8 @@ static int spi_xfer(const uint8_t *tx, uint8_t *rx, int n)
     t.len = (uint32_t)n;
     t.speed_hz = spi_hz;
     t.bits_per_word = 8;
-    return ioctl(spi_fd, SPI_IOC_MESSAGE(1), &t) < 0 ? -1 : 0;
+    if (ioctl(spi_fd, SPI_IOC_MESSAGE(1), &t) < 0) { spi_errors++; return -1; }
+    return 0;
 }
 
 static void spi_close(void)
@@ -144,46 +162,55 @@ static void spi_close(void)
 }
 
 // ------------------------------------------------------------- cap power
-static int ext5v_prev = -1;
+#define EXT5V "/sys/class/leds/ext_5v_out/brightness"
+static int ext5v_prev = -1; // 0 if we switched the rail on and must switch it off again
 
-static void ext5v_on(void)
+// Returns 0 when the rail is on, else errno of the failed write.
+static int ext5v_on(void)
 {
-    const char *p = "/sys/class/leds/ext_5v_out/brightness";
-    FILE *f = fopen(p, "r");
-    if (!f) return;
+    FILE *f = fopen(EXT5V, "r");
+    if (!f) return 0; // no such control: assume always powered
     int v = 0;
     if (fscanf(f, "%d", &v) != 1) v = 0;
     fclose(f);
-    if (v > 0) return;
-    if ((f = fopen(p, "w"))) {
-        fputs("1\n", f);
-        fclose(f);
-        ext5v_prev = 0;
-        sleep_us(250000);
-    }
+    if (v > 0) return 0;
+    int fd = open(EXT5V, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return errno;
+    int ok = write(fd, "1\n", 2) == 2;
+    int e = errno;
+    close(fd);
+    if (!ok) return e;
+    ext5v_prev = 0;
+    sleep_us(250000);
+    return 0;
 }
 
 static void ext5v_restore(void)
 {
     if (ext5v_prev != 0) return;
-    FILE *f = fopen("/sys/class/leds/ext_5v_out/brightness", "w");
-    if (f) { fputs("0\n", f); fclose(f); }
+    int fd = open(EXT5V, O_WRONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        if (write(fd, "0\n", 2) != 2) { /* nothing else to do */ }
+        close(fd);
+    }
     ext5v_prev = -1;
 }
 
-// PI4IOE5V6408 on the LoRa cap: returns 1 if present; with power=1 drives P0 high.
-static int pi4io(int power)
+// PI4IOE5V6408 on the LoRa cap. Returns 1 if it answers with the right
+// manufacturer ID (0b101 in bits 7..5); then drives P0 (antenna switch) high.
+// Returns -errno if the bus itself cannot be opened.
+static int pi4io_power(void)
 {
     int fd = open("/dev/i2c-1", O_RDWR | O_CLOEXEC);
-    if (fd < 0) return 0;
+    if (fd < 0) return -errno;
     int ok = 0;
     if (ioctl(fd, I2C_SLAVE, 0x43) == 0) {
         uint8_t reg = 0x01, id = 0;
         for (int tries = 0; tries < 3 && !ok; tries++) {
-            if (write(fd, &reg, 1) == 1 && read(fd, &id, 1) == 1) ok = 1;
+            if (write(fd, &reg, 1) == 1 && read(fd, &id, 1) == 1) ok = (id & 0xE0) == 0xA0;
             else sleep_us(50000);
         }
-        if (ok && power) {
+        if (ok) {
             uint8_t r[3] = {0x05, 0x07, 0x03}, v[3];
             for (int k = 0; k < 3; k++)
                 if (write(fd, &r[k], 1) != 1 || read(fd, &v[k], 1) != 1) ok = 0;
@@ -200,10 +227,13 @@ static int pi4io(int power)
 }
 
 // Other programs that drive the cap radio. Running alongside them would break both.
+// Only the program name and a script name in argv[1] are compared.
 static int radio_user(char *out, size_t n)
 {
-    static const char *names[] = {"camillia", "meshtastic", "meshterm", "meshcore", "meshzero",
-                                  "cardmesh", "lorascan", "cap-lora-1262", "cap-cc1101", "pocketmesh"};
+    static const char *names[] = {"camillia", "meshtastic", "meshterm", "meshcore", "meshzero", "cardmesh",
+                                  "lorascan", "lora-decoder", "loradecoder", "cap-lora-1262", "cap-cc1101",
+                                  "pocketmesh", "quartermaster", "rf-heatmap", "rfheatmap", "subghz",
+                                  "zerosub", "ghost-hunter", "ghosthunter", "meshtandem", "plai"};
     DIR *d = opendir("/proc");
     if (!d) return 0;
     struct dirent *e;
@@ -211,7 +241,7 @@ static int radio_user(char *out, size_t n)
     pid_t me = getpid();
     while (!found && (e = readdir(d))) {
         if (!isdigit((unsigned char)e->d_name[0]) || atoi(e->d_name) == me) continue;
-        char path[300], buf[512];
+        char path[300], buf[1024];
         snprintf(path, sizeof path, "/proc/%s/cmdline", e->d_name);
         int fd = open(path, O_RDONLY | O_CLOEXEC);
         if (fd < 0) continue;
@@ -219,13 +249,24 @@ static int radio_user(char *out, size_t n)
         close(fd);
         if (len <= 0) continue;
         buf[len] = 0;
-        for (ssize_t i = 0; i < len; i++) buf[i] = buf[i] ? (char)tolower((unsigned char)buf[i]) : ' ';
-        for (size_t k = 0; k < sizeof names / sizeof names[0]; k++)
-            if (strstr(buf, names[k])) {
-                snprintf(out, n, "%s", names[k]);
-                found = 1;
-                break;
-            }
+        const char *args[2] = {buf, NULL};
+        size_t l0 = strlen(buf);
+        if ((ssize_t)l0 + 1 < len) args[1] = buf + l0 + 1;
+        for (int a = 0; a < 2 && !found; a++) {
+            if (!args[a] || args[a][0] == '-') continue;
+            const char *base = strrchr(args[a], '/');
+            base = base ? base + 1 : args[a];
+            char low[128];
+            size_t k = 0;
+            for (; base[k] && k < sizeof low - 1; k++) low[k] = (char)tolower((unsigned char)base[k]);
+            low[k] = 0;
+            for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+                if (strncmp(low, names[i], strlen(names[i])) == 0) {
+                    snprintf(out, n, "%s", base);
+                    found = 1;
+                    break;
+                }
+        }
     }
     closedir(d);
     return found;
@@ -235,19 +276,22 @@ static int radio_user(char *out, size_t n)
 #define SX_BUSY 22
 #define SX_RESET 26
 
+static int sx_fail; // consecutive BUSY timeouts
+
 static int sx_wait(double ms)
 {
     double end = now_ms() + ms;
     while (gpio_read(SX_BUSY)) {
-        if (now_ms() > end) return -1;
+        if (now_ms() > end) { sx_fail++; return -1; }
         sleep_us(100);
     }
+    sx_fail = 0;
     return 0;
 }
 
 static int sx_cmd(uint8_t op, const uint8_t *p, int n)
 {
-    if (op == 0x83 || op == 0xD1 || op == 0xD2) return -1; // SetTx / SetTxContinuousWave / SetTxInfinitePreamble
+    if (op == 0x83 || op == 0xD1 || op == 0xD2) return -1; // SetTx / TxContinuousWave / TxInfinitePreamble
     if (sx_wait(100)) return -1;
     uint8_t tx[16] = {op}, rx[16];
     memcpy(tx + 1, p, (size_t)n);
@@ -288,8 +332,14 @@ static int sx_freq(double mhz)
 
 static int sx_open(void)
 {
+    // A falling NSS edge wakes the chip from sleep: send GetStatus without waiting.
+    uint8_t tx[2] = {0xC0, 0}, rx[2];
+    spi_xfer(tx, rx, 2);
+    sleep_us(2000);
     if (sx_wait(100)) {
-        // Only on the LoRa cap is GPIO26 the radio reset, so this runs after pi4io() said yes.
+        // Only on the LoRa cap is GPIO26 the radio reset; we only get here after
+        // the cap's I/O expander answered with the right ID.
+        gpio_set_fsel(SX_RESET, 1);
         gpio_write(SX_RESET, 0);
         sleep_us(2000);
         gpio_write(SX_RESET, 1);
@@ -313,17 +363,27 @@ static int sx_open(void)
     return 0;
 }
 
-static int sx_band(const radio_band *b, double step_mhz)
+static long sx_settle_us = 700;
+
+static float sx_band(double f0, double f1, double step_mhz)
 {
     static const uint8_t stdby[] = {0x01};
     sx_cmd(0x80, stdby, 1);
-    uint8_t img[2] = {(uint8_t)floor(b->f0 / 4), (uint8_t)(floor(b->f1 / 4) + 1)};
-    if (sx_cmd(0x98, img, 2)) return -1;
+    uint8_t img[2] = {(uint8_t)floor(f0 / 4), (uint8_t)(floor(f1 / 4) + 1)};
+    sx_cmd(0x98, img, 2);
     sleep_us(5000);
     sx_wait(500);
-    // LoRa SF7, bandwidth close to the sweep step: 125 or 500 kHz.
-    uint8_t mod[4] = {7, (uint8_t)(step_mhz > 0.2 ? 0x06 : 0x04), 0x01, 0x00};
-    return sx_cmd(0x8B, mod, 4);
+    // LoRa bandwidth: the narrowest one that still covers a sweep step
+    // (narrower than 31.25 kHz settles too slowly for a sweep).
+    static const struct { float khz; uint8_t code; long settle; } bw[] = {
+        {31.25f, 0x02, 1500}, {41.7f, 0x0A, 1200}, {62.5f, 0x03, 1000},
+        {125.0f, 0x04, 700}, {250.0f, 0x05, 600}, {500.0f, 0x06, 500}};
+    int k = 0;
+    while (k < 5 && bw[k].khz < step_mhz * 1000) k++;
+    uint8_t mod[4] = {7, bw[k].code, 0x01, 0x00};
+    sx_cmd(0x8B, mod, 4);
+    sx_settle_us = bw[k].settle;
+    return bw[k].khz;
 }
 
 static float sx_measure(double mhz)
@@ -332,11 +392,11 @@ static float sx_measure(double mhz)
     sx_cmd(0x80, stdby, 1);
     sx_freq(mhz);
     sx_cmd(0x82, rxc, 3);
-    sleep_us(700);
-    float best = -200;
+    sleep_us(sx_settle_us);
+    float best = NAN;
     for (int k = 0; k < 3; k++) {
         uint8_t v;
-        if (sx_read(0x15, &v, 1) == 0 && -v / 2.0f > best) best = -v / 2.0f;
+        if (sx_read(0x15, &v, 1) == 0 && (isnan(best) || -v / 2.0f > best)) best = -v / 2.0f;
         sleep_us(200);
     }
     return best;
@@ -383,13 +443,18 @@ static void cc_read_burst(uint8_t a, uint8_t *d, int n)
     memcpy(d, rx + 1, (size_t)n);
 }
 
+static uint8_t cc_version;
+
 static int cc_open(void)
 {
-    if (gpio14_saved_fsel < 0) gpio14_saved_fsel = gpio_get_fsel(CC_RFSW0);
+    // After SPWD the chip needs a CS edge and time for the crystal before SRES.
+    cc_strobe(0x36);
+    sleep_us(1000);
     cc_strobe(0x30); // SRES
     sleep_us(2000);
     uint8_t part = cc_status(0x30), ver = cc_status(0x31);
     if (part != 0x00 || ver == 0x00 || ver == 0xFF) return -1;
+    cc_version = ver;
     static const uint8_t cfg[][2] = {
         {0x01, 0x2E}, {0x02, 0x2E},             // GDO1/GDO0 hi-Z
         {0x03, 0x47}, {0x07, 0x04}, {0x08, 0x32}, // async serial mode, no packet handling
@@ -399,22 +464,25 @@ static int cc_open(void)
         {0x19, 0x16}, {0x1A, 0x6C}, {0x1B, 0x43}, {0x1C, 0x40}, {0x1D, 0x91},
         {0x21, 0x56}, {0x22, 0x10},
         {0x23, 0xE9}, {0x24, 0x2A}, {0x25, 0x00}, {0x26, 0x1F},
-        {0x2E, 0x09},
+        {0x2E, 0x0B},                           // TEST0: VCO selection calibration on
     };
     for (size_t k = 0; k < sizeof cfg / sizeof cfg[0]; k++) cc_write(cfg[k][0], cfg[k][1]);
+    if (gpio14_saved_fsel < 0) gpio14_saved_fsel = gpio_get_fsel(CC_RFSW0);
     gpio_set_fsel(CC_RFSW0, 1); // output
     return 0;
 }
 
 static uint8_t cc_cal[RADIO_PTS][3];
 static int cc_cal_ok;
+static double cc_cal_time;
+static long cc_settle_us = 400;
 
-static void cc_band(const radio_band *b, double step_mhz)
+static float cc_band(double f0, double f1, double step_mhz)
 {
     cc_strobe(0x36); // SIDLE
     // Front-end switch: RF_SW0 on GPIO14, RF_SW1 on GDO2 (0x2F = low, 0x6F = high).
-    double c = (b->f0 + b->f1) / 2;
-    int sw0 = c < 360 ? 0 : 1, sw1 = (c < 360 || c > 600) ? 1 : 0;
+    double c = (f0 + f1) / 2;
+    int sw0 = c < 368 ? 0 : 1, sw1 = (c < 368 || c > 620) ? 1 : 0;
     gpio_write(CC_RFSW0, sw0);
     cc_write(0x00, sw1 ? 0x6F : 0x2F);
     // Narrowest channel filter that still covers one sweep step.
@@ -428,7 +496,10 @@ static void cc_band(const radio_band *b, double step_mhz)
     // Recommended TEST2/TEST1 depend on the filter bandwidth.
     cc_write(0x2C, bw[k].khz > 325 ? 0x88 : 0x81);
     cc_write(0x2D, bw[k].khz > 325 ? 0x31 : 0x35);
+    // RSSI needs longer to settle behind a narrow filter.
+    cc_settle_us = 200 + 18000 / bw[k].khz;
     cc_cal_ok = 0;
+    return (float)bw[k].khz;
 }
 
 static void cc_set_freq(double mhz)
@@ -444,8 +515,11 @@ static float cc_rssi(void)
     return (v >= 128 ? (v - 256) / 2.0f : v / 2.0f) - 74.0f;
 }
 
+static int cc_not_rx; // points where the chip did not reach RX
+
 // Fast hopping as in TI DN505: calibrate every point once, then reuse the
 // stored FSCAL3..1 values so each later hop only needs the PLL to settle.
+// The table is refreshed every 45 s against temperature drift.
 static float cc_measure(int i, double mhz)
 {
     cc_strobe(0x36);
@@ -459,7 +533,8 @@ static float cc_measure(int i, double mhz)
         cc_write_burst(0x23, cc_cal[i], 3);
     }
     cc_strobe(0x34); // SRX
-    sleep_us(350);
+    sleep_us(cc_settle_us);
+    if ((cc_status(0x35) & 0x1F) != 0x0D) cc_not_rx++;
     float best = -200;
     for (int k = 0; k < 3; k++) {
         float v = cc_rssi();
@@ -479,44 +554,110 @@ static void cc_close(void)
     }
 }
 
-// ---------------------------------------------------------------- thread
-static void shutdown_radio(int kind)
+// ------------------------------------------------------------- simulator
+static uint32_t sim_rng = 12345;
+static float sim_noise(void)
 {
+    sim_rng = sim_rng * 1664525u + 1013904223u;
+    return ((sim_rng >> 8) & 0xFFFF) / 65536.0f;
+}
+
+static float sim_measure(double f, double bw_mhz)
+{
+    double t = now_ms() / 1000.0;
+    float v = -106 + 4 * sim_noise();
+    static const struct { double f, dbm, period, duty; } tx[] = {
+        {433.92, -48, 7.0, 0.12}, {434.42, -71, 3.0, 0.5}, {433.35, -88, 20, 1.0},
+        {868.30, -62, 5.0, 0.15}, {869.525, -77, 11.0, 0.08}, {868.95, -84, 9.0, 0.2}, {865.70, -93, 1, 1.0}};
+    for (size_t k = 0; k < sizeof tx / sizeof tx[0]; k++) {
+        double d = fabs(f - tx[k].f) / fmax(bw_mhz, 0.02);
+        if (d > 3 || fmod(t + k * 1.7, tx[k].period) > tx[k].period * tx[k].duty) continue;
+        float p = (float)(tx[k].dbm - 12 * d * d) + 2 * sim_noise();
+        if (p > v) v = p;
+    }
+    sleep_us(1500);
+    return v;
+}
+
+// ---------------------------------------------------------------- thread
+static void close_radio(int kind)
+{
+    if (kind == RK_SIM) return;
     if (kind == RK_SX1262) sx_close();
     else if (kind == RK_CC1101) cc_close();
     spi_close();
-    ext5v_restore();
+}
+
+static const char *access_hint(int e)
+{
+    return (e == EACCES || e == EPERM) ? "no permission" : strerror(e);
 }
 
 static int probe(void)
 {
+    if (radio_sim) return RK_SIM;
     char who[64];
     if (radio_user(who, sizeof who)) {
         set_msg(RS_ERROR, "Radio in use by %s.|Close it to use the cap here.", who);
         return RK_NONE;
     }
     if (gpio_open()) {
-        set_msg(RS_ERROR, "/dev/gpiomem: %s", strerror(errno));
+        set_msg(RS_ERROR, "Cannot open /dev/gpiomem:|%s (group gpio).", access_hint(errno));
         return RK_NONE;
     }
-    ext5v_on();
-    if (pi4io(1)) {
-        if (spi_open(1000000) == 0 && sx_open() == 0) return RK_SX1262;
-        spi_close();
+    int e = ext5v_on();
+    if (e) {
+        set_msg(RS_ERROR, "Cannot switch on cap power:|%s. Enable 5V under|Settings > ExtPort.", access_hint(e));
+        return RK_NONE;
     }
-    if (spi_open(500000) == 0 && cc_open() == 0) return RK_CC1101;
+    int pi = pi4io_power();
+    if (pi < 0) {
+        set_msg(RS_ERROR, "Cannot open /dev/i2c-1:|%s (group i2c).", access_hint(-pi));
+        return RK_NONE;
+    }
+    if (spi_open(pi ? 1000000 : 500000)) {
+        set_msg(RS_ERROR, "Cannot open /dev/spidev0.1:|%s (group spi).", access_hint(errno));
+        return RK_NONE;
+    }
+    if (pi == 1) {
+        // The NFC app's overlay turns GPIO22 (SX1262 BUSY) into a chip select.
+        if (gpio_get_fsel(SX_BUSY) != 0) {
+            spi_close();
+            set_msg(RS_ERROR, "LoRa cap found, but GPIO22 is|taken by the NFC overlay.|Reboot to free it.");
+            return RK_NONE;
+        }
+        if (sx_open() == 0) return RK_SX1262;
+        spi_close();
+        set_msg(RS_ERROR, "LoRa cap found, but the SX1262|does not answer. Power-cycle|the device.");
+        return RK_NONE;
+    }
+    spi_open(500000);
+    if (cc_open() == 0) return RK_CC1101;
     spi_close();
-    ext5v_restore();
     set_msg(RS_ERROR, "No radio cap found.|Power off, attach the LoRa-1262|or CC1101 cap, power on.");
     return RK_NONE;
+}
+
+static void publish_axis(int kind, int band, double f0, double f1, float bw)
+{
+    pthread_mutex_lock(&R.lock);
+    R.kind = kind;
+    R.band = band;
+    R.f0 = f0;
+    R.f1 = f1;
+    R.bw_khz = bw;
+    for (int i = 0; i < RADIO_PTS; i++) R.live[i] = R.last[i] = NAN;
+    R.gen++;
+    R.status = RS_RUNNING;
+    snprintf(R.msg, sizeof R.msg, "%s", kind == RK_SX1262 ? "LoRa-1262" : kind == RK_SIM ? "SIM" : "CC1101");
+    pthread_mutex_unlock(&R.lock);
 }
 
 static void *radio_main(void *arg)
 {
     (void)arg;
-    int kind = RK_NONE, band = 0, pos = 0;
-    const radio_band *b = NULL;
-    double step = 0, t_sweep = 0;
+    int kind = RK_NONE, band = 0, pos = 0, need_axis = 1;
+    double f0 = 0, f1 = 0, step = 0, t_sweep = 0;
     while (!thr_stop) {
         if (kind == RK_NONE) {
             set_msg(RS_PROBING, "Looking for a radio cap...");
@@ -525,35 +666,49 @@ static void *radio_main(void *arg)
                 for (int k = 0; k < 30 && !thr_stop; k++) sleep_us(100000);
                 continue;
             }
-            band = 0;
-            band_req = -1;
-            b = NULL;
+            int nb;
+            radio_bands(kind, &nb);
+            pthread_mutex_lock(&R.lock);
+            band = want_band >= 0 && want_band < nb ? want_band : 0;
+            req_band = -1;
+            req_span = 0;
+            pthread_mutex_unlock(&R.lock);
+            need_axis = 1;
+            spi_errors = sx_fail = cc_not_rx = 0;
         }
         int nb;
         const radio_band *bands = radio_bands(kind, &nb);
-        if (band_req >= 0) { band = band_req % nb; band_req = -1; b = NULL; }
-        if (!b) {
-            b = &bands[band];
-            step = (b->f1 - b->f0) / RADIO_PTS;
-            if (kind == RK_SX1262) sx_band(b, step);
-            else cc_band(b, step);
-            pthread_mutex_lock(&R.lock);
-            R.kind = kind;
-            R.band = band;
-            R.f0 = b->f0;
-            R.f1 = b->f1;
-            for (int i = 0; i < RADIO_PTS; i++) R.live[i] = R.last[i] = NAN;
-            R.gen++;
-            R.status = RS_RUNNING;
-            snprintf(R.msg, sizeof R.msg, "%s", kind == RK_SX1262 ? "LoRa-1262" : "CC1101");
-            pthread_mutex_unlock(&R.lock);
+        pthread_mutex_lock(&R.lock);
+        if (req_band >= 0) { band = req_band % nb; req_band = -1; req_span = 0; need_axis = 1; }
+        if (req_span) {
+            double lo, hi;
+            radio_limits(kind, (req_f0 + req_f1) / 2, &lo, &hi);
+            f0 = fmax(req_f0, lo);
+            f1 = fmin(req_f1, hi);
+            band = -1;
+            req_span = 0;
+            need_axis = 2;
+        }
+        pthread_mutex_unlock(&R.lock);
+        if (need_axis) {
+            if (need_axis == 1) { f0 = bands[band].f0; f1 = bands[band].f1; }
+            step = (f1 - f0) / RADIO_PTS;
+            float bw = kind == RK_SX1262 ? sx_band(f0, f1, step)
+                       : kind == RK_SIM   ? (float)fmax(58, step * 1000)
+                                          : cc_band(f0, f1, step);
+            publish_axis(kind, band, f0, f1, bw);
+            if (band >= 0) want_band = band;
             pos = 0;
+            need_axis = 0;
             t_sweep = now_ms();
+            cc_cal_time = t_sweep;
         }
         // A handful of points per round keeps band changes responsive.
         for (int k = 0; k < 8 && pos < RADIO_PTS; k++, pos++) {
-            double f = b->f0 + (pos + 0.5) * step;
-            float v = kind == RK_SX1262 ? sx_measure(f) : cc_measure(pos, f);
+            double f = f0 + (pos + 0.5) * step;
+            float v = kind == RK_SX1262 ? sx_measure(f)
+                      : kind == RK_SIM   ? sim_measure(f, R.bw_khz / 1000.0)
+                                         : cc_measure(pos, f);
             pthread_mutex_lock(&R.lock);
             R.live[pos] = v;
             pthread_mutex_unlock(&R.lock);
@@ -565,12 +720,24 @@ static void *radio_main(void *arg)
             R.seq++;
             R.sweep_ms = (float)(t - t_sweep);
             pthread_mutex_unlock(&R.lock);
-            if (kind == RK_CC1101) cc_cal_ok = 1;
             pos = 0;
             t_sweep = t;
+            if (kind == RK_CC1101) {
+                cc_cal_ok = 1;
+                if (t - cc_cal_time > 45000) { cc_cal_ok = 0; cc_cal_time = t; }
+            }
+            // Lost the radio? Re-detect instead of drawing a flat line forever.
+            int lost = spi_errors > 20 || (kind == RK_SX1262 && sx_fail > 10) ||
+                       (kind == RK_CC1101 && (cc_not_rx > RADIO_PTS / 2 || cc_status(0x31) != cc_version));
+            spi_errors = cc_not_rx = 0;
+            if (lost) {
+                close_radio(kind);
+                kind = RK_NONE;
+            }
         }
     }
-    shutdown_radio(kind);
+    close_radio(kind);
+    if (kind != RK_SIM) ext5v_restore();
     pthread_mutex_lock(&R.lock);
     R.kind = RK_NONE;
     R.status = RS_OFF;
@@ -593,13 +760,31 @@ void radio_stop(void)
     thr_running = 0;
 }
 
+void radio_set_band(int band)
+{
+    pthread_mutex_lock(&R.lock);
+    want_band = band;
+    req_band = band;
+    pthread_mutex_unlock(&R.lock);
+}
+
 void radio_step_band(int delta)
 {
     pthread_mutex_lock(&R.lock);
-    int kind = R.kind, band = R.band;
-    pthread_mutex_unlock(&R.lock);
     int n;
-    radio_bands(kind, &n);
-    if (n == 0) return;
-    band_req = ((band + delta) % n + n) % n;
+    radio_bands(R.kind, &n);
+    if (n > 0) {
+        int base = req_band >= 0 ? req_band : R.band >= 0 ? R.band : want_band;
+        req_band = ((base + delta) % n + n) % n;
+    }
+    pthread_mutex_unlock(&R.lock);
+}
+
+void radio_set_span(double f0, double f1)
+{
+    pthread_mutex_lock(&R.lock);
+    req_f0 = f0;
+    req_f1 = f1;
+    req_span = 1;
+    pthread_mutex_unlock(&R.lock);
 }

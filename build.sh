@@ -5,7 +5,7 @@ VERSION="${1:-0.1.0}"
 HOST="${CPZ_HOST:-cpz}"
 cd "$(dirname "$0")"
 ssh "$HOST" 'mkdir -p ~/spectrumzero-build'
-scp -q src/main.c src/radio.c src/radio.h src/font8.h packaging/spectrumzero.desktop \
+scp -q src/main.c src/radio.c src/radio.h src/png.c src/png.h src/font8.h packaging/spectrumzero.desktop \
     packaging/spectrumzero.png packaging/build-deb.sh "$HOST:spectrumzero-build/"
 ssh "$HOST" "sh ~/spectrumzero-build/build-deb.sh $VERSION"
 mkdir -p dist
