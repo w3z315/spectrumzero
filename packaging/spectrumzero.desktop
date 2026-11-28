@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Spectrum
+Exec=/usr/share/APPLaunch/bin/spectrumzero
+Terminal=false
+Icon=share/images/spectrumzero.png
+Type=Application
